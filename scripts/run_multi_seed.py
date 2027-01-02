@@ -255,6 +255,8 @@ def trajectory_json(state) -> list[dict]:
                 if d and d.planner_decision
                 else None
             ),
+            **({"reused_from_iteration": r.reused_from_iteration}
+               if r.reused_from_iteration is not None else {}),
         })
     return out
 
@@ -919,7 +921,7 @@ async def main() -> int:
 
     manifest = campaign_manifest(args, train_ref, val_ref, llm_id, total_s, rows_a, rows_b)
     write_json(os.path.join(art_root, "manifest.json"), manifest)
-    with open(os.path.join(art_root, "README.md"), "w") as fh:
+    with open(os.path.join(art_root, "README.md"), "w", encoding="utf-8") as fh:
         fh.write(MANIFEST_README)
     write_json(os.path.join(art_root, "experiment_a_full.json"), rows_a)
     write_json(os.path.join(art_root, "experiment_b_full.json"), rows_b)

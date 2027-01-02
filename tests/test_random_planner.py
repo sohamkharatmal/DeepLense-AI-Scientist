@@ -157,21 +157,45 @@ def test_random_cli_never_builds_llm(monkeypatch, tmp_path, flags, seed):
     assert not (tmp_path / "experiment_loop_trajectory.json").exists()
 
 
+def test_random_cli_counts_no_epochs_for_a_reused_run(monkeypatch, tmp_path):
+    monkeypatch.setattr(cli, "_ref", lambda *args: dataset())
+    monkeypatch.setattr(cli, "TorchTrainBackend", lambda **kw: MockTrainBackend())
+    monkeypatch.setattr(cli, "TorchInferBackend", MockInferBackend)
+    # At seed 9 the second move takes the first one (12 -> 6 epochs) back.
+    argv = ["run_experiment_loop.py", "--data-root", str(tmp_path), "--strategy", "random"]
+    monkeypatch.setattr(sys, "argv", [*argv, "--planner-seed", "9", "--max-iterations", "3"])
+    assert asyncio.run(cli.main()) == 0
+    data = json.loads((tmp_path / "experiment_loop_random.json").read_text())
+    assert [r.get("reused_from_iteration") for r in data["runs"]] == [None, None, 0]
+    assert [r["train_result"]["epochs_run"] for r in data["runs"]] == [12, 6, 12]
+    assert data["epochs_run"] == 18
+
+
 @pytest.mark.parametrize(
-    "flags",
+    ("flags", "message"),
     [
-        ["--strategy", "random", "--planner-diagnostics"],
-        ["--planner-seed", "7"],
-        ["--strategy", "random", "--planner-seed", "-42"],
+        (
+            ["--strategy", "random", "--planner-diagnostics"],
+            "--planner-diagnostics requires the ReAct planner",
+        ),
+        (
+            ["--planner-seed", "7"],
+            "--planner-seed requires --strategy random or tree",
+        ),
+        (
+            ["--strategy", "random", "--planner-seed", "-42"],
+            "--planner-seed must be nonnegative",
+        ),
     ],
 )
-def test_reject_incompatible_planner_options(monkeypatch, flags):
+def test_reject_incompatible_planner_options(monkeypatch, tmp_path, capsys, flags, message):
     monkeypatch.setattr(
-        sys, "argv", ["run_experiment_loop.py", "--data-root", "unused", *flags]
+        sys, "argv", ["run_experiment_loop.py", "--data-root", str(tmp_path), *flags]
     )
     with pytest.raises(SystemExit) as error:
         asyncio.run(cli.main())
     assert error.value.code == 2
+    assert message in capsys.readouterr().err
 
 
 def test_random_search_rejects_missing_baseline():

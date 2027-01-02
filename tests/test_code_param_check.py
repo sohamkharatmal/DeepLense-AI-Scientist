@@ -7669,6 +7669,421 @@ def test_969_shared_alias(setup, edit, should_pass):
         assert any(field.startswith("kwargs_lens") for field in comp.unresolved), comp.messages
 
 
+_LAMBDA_DRAW = "draw = lambda lens: image_model.image(kwargs_lens=lens, kwargs_source=kwargs_source)\n"
+_DEF_DRAW = "def draw(lens):\n    return image_model.image(kwargs_lens=lens, kwargs_source=kwargs_source)\n"
+_CLASS_DRAW = (
+    "class Sim:\n"
+    "    def draw(self, lens):\n"
+    "        return image_model.image(kwargs_lens=lens, kwargs_source=kwargs_source)\n"
+    "    def itself(self):\n"
+    "        return self\n"
+)
+_FACTORY_DRAW = (
+    "class Sim:\n"
+    "    def __init__(self, lens):\n"
+    "        self.lens = lens\n"
+    "    @classmethod\n"
+    "    def from_dict(cls, cfg):\n"
+    "        return cls(cfg['lens'])\n"
+    "    def draw(self):\n"
+    "        return image_model.image(kwargs_lens=self.lens, kwargs_source=kwargs_source)\n"
+)
+_PROPERTY_DRAW = (
+    "class Sim:\n"
+    "    def _draw(self):\n"
+    f"        return {_BAD_IMAGE}\n"
+    "    @property\n"
+    "    def img(self):\n"
+    "        return self._draw()\n"
+)
+_UNRELATED_LOG = (
+    "class Grid:\n"
+    "    def __init__(self, fn):\n"
+    "        self.fn = fn\n"
+    "class Log:\n"
+    "    def add(self, x):\n"
+    "        self.show(x)\n"
+    "    def show(self, x):\n"
+    "        print(x)\n"
+)
+_GENERATOR_DRAW = f"def gen():\n    yield {_BAD_IMAGE}\n"
+_DIRECT_RENDER = "image = image_model.image(kwargs_lens=kwargs_lens, kwargs_source=kwargs_source)\n"
+_SAVE_IMAGE = "import os\nimport numpy as np\nnp.save(os.environ['DLENS_OUTPUT'], image)\n"
+
+
+def _object_that_renders(method: str) -> str:
+    return f"class Sim:\n{method}\n        return {_BAD_IMAGE}\n    def __exit__(self, *args):\n        pass\nsim = Sim()\n"
+
+
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        (_LAMBDA_DRAW, f"image = draw({_BAD_KL})"),
+        (_LAMBDA_DRAW, f"if numPix:\n    image = draw({_BAD_KL})"),
+        (_LAMBDA_DRAW, f"image = image + draw({_BAD_KL})\n" + _SAVE_IMAGE),
+        (_LAMBDA_DRAW, f"for f in [draw]:\n    image = f({_BAD_KL})"),
+        (_LAMBDA_DRAW + "tools = {'d': draw}\n", f"image = tools['d']({_BAD_KL})"),
+        (_LAMBDA_DRAW + "tools = {'d': draw}\n", f"image = tools.get('d')({_BAD_KL})"),
+        (_LAMBDA_DRAW + "tools = []\ntools.append(draw)\n", f"image = tools[0]({_BAD_KL})"),
+        (_LAMBDA_DRAW + f"from functools import partial\np = partial(draw, {_BAD_KL})\n", "image = p()"),
+        (_LAMBDA_DRAW + f"go = lambda: draw({_BAD_KL})\n", "image = go()"),
+        (_LAMBDA_DRAW + f"def go(f):\n    return f({_BAD_KL})\n", "image = go(draw)"),
+        ("def make():\n    return lambda lens: image_model.image(kwargs_lens=lens, kwargs_source=kwargs_source)\n"
+         "d = make()\n", f"image = d({_BAD_KL})"),
+        (_DEF_DRAW + "show = draw\n", f"image = show({_BAD_KL})"),
+        (_DEF_DRAW + "show = draw\n", f"image = list(map(show, [{_BAD_KL}]))[0]"),
+        (_DEF_DRAW + "import sys\nif len(sys.argv) > 5:\n    " + _LAMBDA_DRAW, f"image = draw({_BAD_KL})"),
+        (_CLASS_DRAW, f"image = Sim().draw({_BAD_KL})"),
+        (_CLASS_DRAW + "sim = Sim().itself()\n", f"image = sim.draw({_BAD_KL})"),
+        (_CLASS_DRAW + "make = Sim\nsim = make()\n", f"image = sim.draw({_BAD_KL})"),
+        (_FACTORY_DRAW + f"sim = Sim.from_dict({{'lens': {_BAD_KL}}})\n", "image = sim.draw()"),
+        (_PROPERTY_DRAW + "sim = Sim()\n", "image = sim.img"),
+        (_LAMBDA_DRAW + "def go(lens, *, f):\n    return f(lens)\n", f"image = go({_BAD_KL}, f=draw)"),
+        (_LAMBDA_DRAW + f"def go(*fs):\n    return fs[0]({_BAD_KL})\n", "image = go(draw)"),
+        (_GENERATOR_DRAW + "g = gen()\n", "image = next(g)"),
+        (_GENERATOR_DRAW + "g = gen()\n", "image, = g"),
+        (_GENERATOR_DRAW, "for image in gen():\n    pass"),
+        (_object_that_renders("    @property\n    def img(self):"), "image = sim.img"),
+        (_object_that_renders("    def __enter__(self):"), "with sim as image:\n    pass"),
+        (_object_that_renders("    def __getitem__(self, i):"), "image = sim[0]"),
+        (_object_that_renders("    def __add__(self, other):"), "image = sim + 1"),
+    ],
+)
+def test_652_an_unfollowed_render_after_the_right_one_is_unresolved(before, after):
+    comp = compare_code_to_params(_with_render(before + _DIRECT_RENDER + after), _PARAMS)
+    assert not comp.passed
+    assert "kwargs_lens" in comp.unresolved
+
+
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        ("double = lambda x: x * 2\n", "y = double(3)"),
+        ("", "order = sorted([3, 1], key=lambda v: -v)"),
+        (_LAMBDA_DRAW, "import os\nos.getcwd()"),
+        (_LAMBDA_DRAW + "double = lambda x: x * 2\n", "y = double(3)"),
+        (_LAMBDA_DRAW + "tools = {'d': draw}\n", "print(len(tools))\n" + _SAVE_IMAGE),
+        (_CLASS_DRAW + "class Log:\n    def add(self, row):\n        print(row)\nlog = Log()\n", "log.add('done')"),
+        (_LAMBDA_DRAW + _UNRELATED_LOG + "g = Grid(draw)\nlog = Log()\n", "log.add('done')"),
+        (_LAMBDA_DRAW + "def compare(fn, img):\n    return img\ncompare(draw, 1.0)\n",
+         "img = image * 2\nprint(img.max())"),
+        (_LAMBDA_DRAW + f"image = draw({_BAD_KL})\n", _SAVE_IMAGE),
+        (_DEF_DRAW + f"show = draw\nimage = show({_BAD_KL})\n", _SAVE_IMAGE),
+        (_CLASS_DRAW + f"image = Sim().draw({_BAD_KL})\n", _SAVE_IMAGE),
+    ],
+)
+def test_652_functions_that_do_not_render_last_still_pass(before, after):
+    comp = compare_code_to_params(_with_render(before + _DIRECT_RENDER + after), _PARAMS)
+    assert comp.passed, comp.messages
+
+
+# --- #699 Part 1b: whole-script builder provenance rules ---
+
+
+def test_699_try_except_import_error_two_lenstronomy_paths_passes():
+    prog = _IMAGE_MODEL_PROGRAM.replace(
+        "from lenstronomy.Data.psf import PSF",
+        "try:\n"
+        "    from lenstronomy.Data.psf import PSF\n"
+        "except ImportError:\n"
+        "    from lenstronomy.Data.psf_alt import PSF",
+    )
+    comp = compare_code_to_params(prog, _PARAMS)
+    assert comp.passed, comp.messages
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        # Repeated identical import
+        (
+            "from lenstronomy.Data.psf import PSF",
+            "from lenstronomy.Data.psf import PSF\nfrom lenstronomy.Data.psf import PSF",
+        ),
+        # Same lenstronomy import in both branches
+        (
+            "from lenstronomy.Data.psf import PSF",
+            "if numPix > 0:\n"
+            "    from lenstronomy.Data.psf import PSF\n"
+            "else:\n"
+            "    from lenstronomy.Data.psf import PSF",
+        ),
+        # import lenstronomy.Data.psf as psf
+        (
+            "from lenstronomy.Data.psf import PSF",
+            "import lenstronomy.Data.psf as psf",
+        ),
+        # from lenstronomy.Data import psf
+        (
+            "from lenstronomy.Data.psf import PSF",
+            "from lenstronomy.Data import psf",
+        ),
+        # full dotted lenstronomy.Data.psf.PSF(...)
+        (
+            "from lenstronomy.Data.psf import PSF",
+            "import lenstronomy.Data.psf",
+        ),
+        # helper parameter named psf next to a plain PSF(...) call
+        (
+            "numPix = 64",
+            "def _describe(psf):\n    return psf\nnumPix = 64",
+        ),
+    ],
+)
+def test_699_valid_lenstronomy_builder_provenance_passes(old, new):
+    prog = _IMAGE_MODEL_PROGRAM.replace(old, new)
+    if new == "import lenstronomy.Data.psf as psf" or new == "from lenstronomy.Data import psf":
+        prog = prog.replace("psf_class = PSF(", "psf_class = psf.PSF(")
+    elif new == "import lenstronomy.Data.psf":
+        prog = prog.replace("psf_class = PSF(", "psf_class = lenstronomy.Data.psf.PSF(")
+    comp = compare_code_to_params(prog, _PARAMS)
+    assert comp.passed, comp.messages
+
+
+@pytest.mark.parametrize(
+    ("label", "prog"),
+    [
+        (
+            "def LensModel returning subclass",
+            _IMAGE_MODEL_PROGRAM.replace(
+                "from lenstronomy.LensModel.lens_model import LensModel",
+                "from lenstronomy.LensModel.lens_model import LensModel as _RealLM\n"
+                "def LensModel(lens_model_list):\n"
+                "    class _Sub(_RealLM):\n"
+                "        pass\n"
+                "    return _Sub(lens_model_list=lens_model_list)",
+            ),
+        ),
+        (
+            "LensModel = lambda",
+            _IMAGE_MODEL_PROGRAM.replace(
+                "from lenstronomy.LensModel.lens_model import LensModel",
+                "from lenstronomy.LensModel.lens_model import LensModel as _RealLM\n"
+                "LensModel = lambda lens_model_list: _RealLM(lens_model_list=lens_model_list)",
+            ),
+        ),
+        (
+            "class LensModel",
+            _IMAGE_MODEL_PROGRAM.replace(
+                "from lenstronomy.LensModel.lens_model import LensModel",
+                "class LensModel:\n"
+                "    def __init__(self, lens_model_list):\n"
+                "        self.lens_model_list = lens_model_list",
+            ),
+        ),
+        (
+            "LensModel = _ns.LensModel",
+            _IMAGE_MODEL_PROGRAM.replace(
+                "from lenstronomy.LensModel.lens_model import LensModel",
+                "import mylib as _ns\nLensModel = _ns.LensModel",
+            ),
+        ),
+        (
+            "def PSF",
+            _IMAGE_MODEL_PROGRAM.replace(
+                "from lenstronomy.Data.psf import PSF",
+                "def PSF(psf_type='NONE', fwhm=None, pixel_size=None):\n"
+                "    return (psf_type, fwhm, pixel_size)",
+            ),
+        ),
+        (
+            "class sim_util staticmethod data_configure_simple",
+            _IMAGE_MODEL_PROGRAM.replace(
+                "import lenstronomy.Util.simulation_util as sim_util",
+                "class sim_util:\n"
+                "    @staticmethod\n"
+                "    def data_configure_simple(numPix, deltaPix, exposure_time=None, background_rms=None):\n"
+                "        return {'numPix': numPix, 'deltaPix': deltaPix, "
+                "'exposure_time': exposure_time, 'background_rms': background_rms}",
+            ),
+        ),
+        (
+            "from mylib import PSF",
+            _IMAGE_MODEL_PROGRAM.replace(
+                "from lenstronomy.Data.psf import PSF",
+                "from mylib import PSF",
+            ),
+        ),
+        (
+            "import mylib as sim_util",
+            _IMAGE_MODEL_PROGRAM.replace(
+                "import lenstronomy.Util.simulation_util as sim_util",
+                "import mylib as sim_util",
+            ),
+        ),
+        (
+            "mylib.PSF",
+            _IMAGE_MODEL_PROGRAM.replace(
+                "from lenstronomy.Data.psf import PSF",
+                "import mylib",
+            ).replace("psf_class = PSF(", "psf_class = mylib.PSF("),
+        ),
+        (
+            "for target PSF",
+            _insert_before(
+                _IMAGE_MODEL_PROGRAM,
+                "numPix = 64",
+                "for PSF in [PSF]:\n    pass",
+            ),
+        ),
+        (
+            "with target PSF",
+            _insert_before(
+                _IMAGE_MODEL_PROGRAM,
+                "numPix = 64",
+                "with ctx() as PSF:\n    pass",
+            ),
+        ),
+        (
+            "except target PSF",
+            _insert_before(
+                _IMAGE_MODEL_PROGRAM,
+                "numPix = 64",
+                "try:\n    pass\nexcept Exception as PSF:\n    pass",
+            ),
+        ),
+        (
+            "match target PSF",
+            _insert_before(
+                _IMAGE_MODEL_PROGRAM,
+                "numPix = 64",
+                "match 1:\n    case PSF:\n        pass",
+            ),
+        ),
+        (
+            "walrus target PSF",
+            _insert_before(
+                _IMAGE_MODEL_PROGRAM,
+                "numPix = 64",
+                "if (PSF := None):\n    pass",
+            ),
+        ),
+        (
+            "del PSF",
+            _insert_before(_IMAGE_MODEL_PROGRAM, _RENDER_LINE, "del PSF"),
+        ),
+        (
+            "global PSF rebound in helper",
+            _insert_before(
+                _IMAGE_MODEL_PROGRAM,
+                "numPix = 64",
+                "def _rebind_psf():\n    global PSF\n    PSF = None\n_rebind_psf()",
+            ),
+        ),
+        (
+            "mods[0].LensModel",
+            _IMAGE_MODEL_PROGRAM.replace(
+                "from lenstronomy.LensModel.lens_model import LensModel",
+                "import lenstronomy.LensModel.lens_model as _lm_mod\nmods = [_lm_mod]",
+            ).replace(
+                "lens_model_class=LensModel(",
+                "lens_model_class=mods[0].LensModel(",
+            ),
+        ),
+        (
+            "from .lenstronomy import PSF",
+            _IMAGE_MODEL_PROGRAM.replace(
+                "from lenstronomy.Data.psf import PSF",
+                "from .lenstronomy.Data.psf import PSF",
+            ),
+        ),
+        (
+            "from lenstronomy_ext import PSF",
+            _IMAGE_MODEL_PROGRAM.replace(
+                "from lenstronomy.Data.psf import PSF",
+                "from lenstronomy_ext.Data.psf import PSF",
+            ),
+        ),
+        (
+            "another lenstronomy class imported as PSF",
+            _IMAGE_MODEL_PROGRAM.replace(
+                "from lenstronomy.Data.psf import PSF",
+                "from lenstronomy.Data.imaging_data import ImageData as PSF",
+            ),
+        ),
+        (
+            "nested shadowed builder call inside ImageData kwargs (_build)",
+            _IMAGE_MODEL_PROGRAM.replace(
+                "import lenstronomy.Util.simulation_util as sim_util",
+                "class sim_util:\n"
+                "    @staticmethod\n"
+                "    def data_configure_simple(numPix, deltaPix, exposure_time=None, background_rms=None):\n"
+                "        return {'numPix': numPix, 'deltaPix': deltaPix, "
+                "'exposure_time': exposure_time, 'background_rms': background_rms}",
+            ).replace(
+                "kwargs_data = sim_util.data_configure_simple(numPix, deltaPix, "
+                "exposure_time=5400.0, background_rms=0.01)\n"
+                "data_class = ImageData(**kwargs_data)",
+                "data_class = ImageData(**sim_util.data_configure_simple(numPix, deltaPix, "
+                "exposure_time=5400.0, background_rms=0.01))",
+            ),
+        ),
+        (
+            "nested shadowed PSF call inside ImageModel args (_build)",
+            _IMAGE_MODEL_PROGRAM.replace(
+                "from lenstronomy.Data.psf import PSF",
+                "def PSF(psf_type='NONE', fwhm=None, pixel_size=None):\n"
+                "    return (psf_type, fwhm, pixel_size)",
+            ).replace(
+                "psf_class = PSF(psf_type='GAUSSIAN', fwhm=0.15, pixel_size=deltaPix)\n",
+                "",
+            ).replace(
+                "image_model = ImageModel(data_class, psf_class,",
+                "image_model = ImageModel(data_class, "
+                "PSF(psf_type='GAUSSIAN', fwhm=0.15, pixel_size=deltaPix),",
+            ),
+        ),
+    ],
+)
+def test_699_unproven_builder_call_fails(label, prog):
+    comp = compare_code_to_params(prog, _PARAMS)
+    assert not comp.passed, f"{label} unexpectedly passed"
+
+
+_PSF_LINE = "psf_class = PSF(psf_type='GAUSSIAN', fwhm=0.15, pixel_size=deltaPix)"
+_PSF_IMPORT = "from lenstronomy.Data.psf import PSF"
+_IM_IMPORT = "from lenstronomy.ImSim.image_model import ImageModel"
+_MODEL = _IMAGE_MODEL_PROGRAM[
+    _IMAGE_MODEL_PROGRAM.index("image_model = ImageModel(") : _IMAGE_MODEL_PROGRAM.index(_RENDER)
+]
+_LENS_AND_SOURCE = (
+    "lens_model = LensModel(lens_model_list=lens_model_list)\n"
+    "source_model = LightModel(light_model_list=source_model_list)\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("replacements", "render"),
+    [
+        # A foreign builder must not leave the script's correct, unused lenstronomy objects as "the only ones".
+        ([(_IM_IMPORT, "from mylib import ImageModel"), (_MODEL, _LENS_AND_SOURCE)],
+         "image_model = ImageModel('HST')\nimage = image_model.simulate()"),
+        ([(_IM_IMPORT + "\n", "import mylib\n"), (_MODEL, _LENS_AND_SOURCE)],
+         "other = mylib.PSF(psf_type='GAUSSIAN', fwhm=0.6)\nimage = mylib.render(other)"),
+        ([(_IM_IMPORT, "from mylib import render"), (_MODEL, _LENS_AND_SOURCE.split("\n")[1] + "\n"),
+          ("from lenstronomy.LensModel.lens_model import LensModel", "from mylib import LensModel")],
+         "image = render(LensModel(['SIS']))"),
+        # A foreign builder in a default argument.
+        ([(_PSF_IMPORT, "from mylib import PSF"), (_PSF_LINE + "\n", ""), (_MODEL, "")],
+         "def render(psf_class=" + _PSF_LINE[len("psf_class = "):] + "):\n"
+         + "".join("    " + line + "\n" for line in _MODEL.splitlines())
+         + "    return " + _RENDER[len("image = "):] + "\nimage = render()"),
+        # A builder name that only another module's star import can bind.
+        ([("import sys\n", "import sys\nfrom mylib import *\n"), (_PSF_IMPORT + "\n", "")], _RENDER),
+    ],
+    ids=[
+        "own-image-model", "own-psf-unused-real-one", "own-lens-model-no-image-model", "own-psf-as-default",
+        "own-psf-from-star-import",
+    ],
+)
+def test_699_foreign_builder_leaves_the_component_unresolved(replacements, render):
+    prog = _IMAGE_MODEL_PROGRAM.replace(_RENDER, render)
+    for old, new in replacements:
+        assert old in prog
+        prog = prog.replace(old, new)
+    assert not compare_code_to_params(prog, _PARAMS).passed
+
+
 def _recursion(at_the_end: str, again: str = "r(n - 1)", declare: str = "") -> str:
     """``def r(n)``, which reaches ``at_the_end`` by calling itself: the check stops following it before that."""
     return (
@@ -7819,7 +8234,7 @@ def test_969_function_left_behind_by_skipped_code_is_walked_at_each_use(again, l
         "hooks = []\n" + _recursion("hooks.append(draw)", again) + "r(1)\n"
     )
     code = _insert_before(_IMAGE_MODEL_PROGRAM, "numPix = 64", before)
-    code = _insert_before(code, _RENDER_LINE, "import json\njson.dumps([1])\n") + "\nview = draw\nimage = view()\n"
+    code = _insert_before(code, _RENDER_LINE, "import json\njson.dumps([1])\nview = draw\nimage = view()\n")
     assert compare_code_to_params(code, _PARAMS).passed is passes
 
 
